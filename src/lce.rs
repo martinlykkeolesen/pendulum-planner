@@ -139,7 +139,7 @@ pub fn inputs(i: &api::PlannerInput) -> Inputs {
         estimated_from: i.estimated_from,
         terminal_price: None,
         grid_wh: 20.0,
-        option_step_bins: num(s, "option_step_bins", 10.0).round().clamp(1.0, 50.0) as u32,
+        option_step_bins: num(s, "option_step_bins", 10.0).round().clamp(5.0, 50.0) as u32,
         now: i.now,
         slot_secs: if i.slot_secs > 0 { i.slot_secs } else { 900 },
     }
@@ -177,7 +177,7 @@ impl api::Planner for PendulumPlanner {
     }
     fn description(&self) -> &'static str {
         concat!(
-            "Plans the whole 48 hours for the lowest bill, like Optimal, and also decides ",
+            "Plans every quarter-hour with a price for the lowest bill, like Optimal, and also decides ",
             "when to switch the inverters off: it weighs sleep against every other choice ",
             "and counts the standby draw in each quarter-hour. Choose it to have sleep ",
             "planned rather than added to idle hours afterwards. Backtested, not yet run ",
@@ -232,8 +232,8 @@ impl api::Planner for PendulumPlanner {
             number(
                 "option_step_bins",
                 "Target step",
-                "Charge/discharge targets every this many 20 Wh bins. 1 is exact and several times slower.",
-                10.0, "bins", 1.0, 50.0, 1.0, true,
+                "Charge/discharge targets every this many 20 Wh bins. Fewer is slower and plans no cheaper.",
+                10.0, "bins", 5.0, 50.0, 1.0, true,
             ),
         ]
     }

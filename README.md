@@ -14,11 +14,11 @@ The crate is named `pendulum-planner` and imported as
 `pendulum_planner`; the shorter `pendulum` is taken on crates.io and is a
 widely used Python library.
 
-Status: v0.1, backtested only. Not run on hardware.
+Status: v0.1.1, backtested only. Not run on hardware.
 
 ## What it does
 
-- Forward dynamic programming over 15-min slots, up to 48 h.
+- Forward dynamic programming over 15-min slots, as far as there are prices.
 - The state is pack energy in 20 Wh bins. Each bin carries the exact energy
   of its best path, so a slot never loses the part of a bin it does not fill.
   "Best" counts the energy in hand at what replacing it costs (sun or grid):
@@ -34,7 +34,10 @@ Status: v0.1, backtested only. Not run on hardware.
   deficit. With selling on, the rest is sold at the export price.
 - Energy left at the horizon end is credited at the mean import price
   (or `terminal_price`), less the discharge loss.
-- EV slots get no discharge; forced-idle slots only rest.
+- EV slots get no discharge.
+- Slots the host sets itself get exactly that: 0 W when forced idle or at a
+  schedule target that is reached, the scheduled power in a balancing block.
+  PV surplus in them is exported, not planned into the pack.
 - At the floor, the bleed is bought from the grid (the host holds the floor).
 - `load_margin_percent` plans for that much more house load than forecast.
   Under emaldo-local it stays 0: the host scales the load it passes by its
@@ -53,9 +56,10 @@ them off (`policy.sleep`). Asleep, the pack keeps its energy, the house runs
 from the grid and the PV is not harvested.
 
 emaldo-local's own DP marks sleep after planning: runs of idle, PV-free slots.
-This planner plans it. Sleep is part of the state, with a counter of how long
-the current run has lasted, so every run lasts at least `sleep_min_slots`
-(each run costs one inverter off/on cycle). The planner then weighs sleep
+This planner plans it. Sleep is part of the state, and a run starts as one jump
+of `sleep_min_slots`, so none is shorter, also at the end of the horizon (each
+run costs one inverter off/on cycle). A slot with 50 W of PV or more in the
+forecast is never slept, as in the host. The planner then weighs sleep
 against everything else: for example, it may sleep through a cheap night
 instead of covering the house from a pack that bleeds, and keep the pack
 for the morning peak. `asleep_slots` tells it a run is already going.
@@ -96,14 +100,14 @@ emaldo-local's `lce-planner-api` `Planner` (id `pendulum`), with the
 host's conventions: floor = reserve − margin, per-leg efficiency =
 √round-trip, bleed = the measured `self_consumption_w` (`idle_cost_w` until it
 is known). Wear counts on every kWh both ways and the minimum spread once per
-cycle, as in the host's own DP. It declares four
-settings (load margin, no daylight sleep, PV fallback factor, target step).
+cycle, as in the host's own DP. It declares three
+settings (no daylight sleep, PV fallback factor, target step).
 Balancing windows (`PlannerInput.balancing`, emaldo-local 0.32 on) are planned
 around: a scheduled mFRR block is delivered, an FCR reservation keeps its
 energy and room, and the inverters stay on in a window and for half an hour
 before it. Tested against emaldo-local 0.37.2; older versions lack the fields.
-emaldo-local must patch the git `lce-planner-api` to its own copy, so both
-sides share one trait.
+emaldo-local must patch the crates.io `lce-planner-api` to its own copy
+(`[patch.crates-io]`), so both sides share one trait.
 
 `ep-cli` (`src/bin/ep_cli.rs`) reads one JSON request per line on stdin and
 writes one plan per line. It is used by the backtest.

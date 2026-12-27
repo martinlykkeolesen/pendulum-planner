@@ -85,8 +85,8 @@ mod tests {
     #[test]
     fn dark_at_night_and_strong_at_summer_noon() {
         // 2026-06-21 00:00 and 11:15 UTC (13:15 local).
-        assert_eq!(clear_sky_w(&SITE, 1_782_000_000 - 1_782_000_000 % 86_400), 0.0);
-        let noon = 1_782_000_000 - 1_782_000_000 % 86_400 + 11 * 3600 + 900;
+        assert_eq!(clear_sky_w(&SITE, 1_782_000_000), 0.0);
+        let noon = 1_782_000_000 + 11 * 3600 + 900;
         let w = clear_sky_w(&SITE, noon);
         assert!((7_000.0..9_500.0).contains(&w), "{w}");
         // Winter noon is far weaker.

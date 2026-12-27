@@ -304,7 +304,7 @@ fn sleep_runs_last_at_least_the_minimum() {
     inp.sleep_min_slots = 4;
     let plan = plan(&inp).unwrap();
     for (i, j) in sleep_runs(&plan) {
-        assert!(j - i >= 4 || j == plan.slots.len(), "run {i}..{j}: {}", plan.reason);
+        assert!(j - i >= 4, "run {i}..{j}: {}", plan.reason);
     }
     inp.sleep_min_slots = 0;
     assert!(crate::plan(&inp).unwrap().slots.iter().all(|s| s.intent != Intent::Sleep));
@@ -405,4 +405,204 @@ fn no_daylight_sleep_keeps_the_day_awake() {
     let plan = plan(&inp).unwrap();
     assert!(plan.slots[45].intent != Intent::Sleep);
     assert!(plan.slots[0].intent == Intent::Sleep);
+}
+
+#[test]
+fn forced_idle_stores_no_pv() {
+    // The host holds 0 W there, so the surplus is exported, with or without
+    // PV routing, and the plan must not count on that energy later.
+    for pv_routing in [false, true] {
+        let mut inp = base(&[1.0; 8]);
+        inp.load_now_w = 300.0;
+        inp.pv_routing = pv_routing;
+        pv(&mut inp, &[5_000.0; 8]);
+        inp.forced_idle = (0..4).map(|k| T0 + k * SLOT).collect();
+        let plan = plan(&inp).unwrap();
+        for s in &plan.slots[..4] {
+            assert_eq!((s.intent, s.power_w), (Intent::Idle, 0.0));
+            assert!((s.soc_end_percent - 50.0).abs() < 1e-6, "{s:?}");
+            assert!((s.export_wh - 1_175.0).abs() < 1e-6, "{s:?}");
+        }
+    }
+}
+
+#[test]
+fn a_reached_charge_target_stores_no_pv() {
+    let mut inp = base(&[1.0; 4]);
+    inp.soc_percent = 60.0;
+    pv(&mut inp, &[4_000.0; 4]);
+    inp.forced = vec![(T0, 50)];
+    let s = &plan(&inp).unwrap().slots[0];
+    assert_eq!((s.intent, s.power_w), (Intent::Idle, 0.0));
+}
+
+#[test]
+fn a_scheduled_charge_block_keeps_its_power_in_the_sun() {
+    let mut inp = base(&[1.0; 4]);
+    pv(&mut inp, &[6_000.0; 4]);
+    inp.balancing = vec![crate::Balancing {
+        start: T0,
+        end: T0 + SLOT,
+        fixed_w: Some(2_000.0),
+        min_soc_percent: 10.0,
+        max_soc_percent: 100.0,
+    }];
+    let s = &plan(&inp).unwrap().slots[0];
+    assert_eq!(s.intent, Intent::Charge);
+    assert!((s.power_w - 2_000.0).abs() < 0.1, "{s:?}");
+}
+
+#[test]
+fn no_sleep_shorter_than_the_minimum_at_the_end() {
+    // Flat prices: sleeping is worth it, but not for fewer than 4 slots.
+    for n in 1..4 {
+        let mut inp = base(&vec![1.0; n]);
+        inp.bleed_w = 200.0;
+        inp.terminal_price = None;
+        inp.sleep_min_slots = 4;
+        assert!(sleep_runs(&plan(&inp).unwrap()).is_empty(), "{n} slots");
+    }
+}
+
+#[test]
+fn no_sleep_with_pv_in_the_forecast() {
+    // Less PV than the house takes: sleeping through it would still be cheaper.
+    let mut inp = base(&[1.0; 12]);
+    inp.bleed_w = 200.0;
+    inp.terminal_price = None;
+    inp.sleep_min_slots = 4;
+    pv(&mut inp, &[0.0, 0.0, 0.0, 0.0, 60.0, 60.0, 49.0, 49.0, 49.0, 49.0, 0.0, 0.0]);
+    let plan = plan(&inp).unwrap();
+    assert_eq!(sleep_runs(&plan), [(0, 4), (6, 12)], "{}", plan.reason);
+}
+
+#[test]
+fn a_long_minimum_run_is_planned_in_full() {
+    let mut inp = base(&[1.0; 96]);
+    inp.bleed_w = 200.0;
+    inp.terminal_price = None;
+    for min in [48, 96, 97, u32::MAX] {
+        inp.sleep_min_slots = min;
+        let runs = sleep_runs(&plan(&inp).unwrap());
+        assert_eq!(runs.len(), usize::from(min <= 96), "{min}: {runs:?}");
+        assert!(runs.iter().all(|(i, j)| j - i >= min as usize), "{min}: {runs:?}");
+    }
+}
+
+/// xorshift: the same cases on every run.
+struct Rng(u64);
+impl Rng {
+    fn f(&mut self, lo: f64, hi: f64) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        lo + (hi - lo) * (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn n(&mut self, max: usize) -> usize {
+        self.f(0.0, max as f64) as usize
+    }
+    fn yes(&mut self, p: f64) -> bool {
+        self.f(0.0, 1.0) < p
+    }
+}
+
+/// Random houses, prices, schedules and balancing blocks. Every plan must keep
+/// what the host does in its own slots, the limits and the sleep rules, and its
+/// SoC must follow from its own power.
+#[test]
+fn random_plans_keep_the_host_rules() {
+    let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+    for case in 0..400 {
+        let n = if r.yes(0.3) { 1 + r.n(8) } else { 8 + r.n(64) };
+        let prices: Vec<f64> = (0..n).map(|_| r.f(-0.3, 3.0)).collect();
+        let mut inp = base(&prices);
+        inp.load_now_w = r.f(100.0, 4_000.0);
+        let peak = if r.yes(0.3) { 200.0 } else { 9_000.0 };
+        let sun: Vec<f64> = (0..n).map(|_| if r.yes(0.5) { r.f(0.0, peak) } else { 0.0 }).collect();
+        pv(&mut inp, &sun);
+        inp.soc_percent = r.f(5.0, 100.0);
+        inp.max_soc_percent = r.f(80.0, 100.0);
+        inp.bleed_w = r.f(0.0, 250.0);
+        inp.sleep_min_slots = r.n(7) as u32;
+        inp.asleep_slots = if r.yes(0.3) { r.n(7) as u32 } else { 0 };
+        inp.sell_from_battery = r.yes(0.5);
+        inp.pv_routing = r.yes(0.5);
+        inp.terminal_price = None;
+        for k in 0..n {
+            let t = T0 + k as i64 * SLOT;
+            if r.yes(0.1) {
+                inp.forced_idle.push(t);
+            } else if r.yes(0.1) {
+                let to = 1 + r.n(100) as u8;
+                inp.forced.push((t, if r.yes(0.5) { to } else { (256 - to as u16) as u8 }));
+            }
+            if r.yes(0.1) {
+                inp.ev_slots.push(t);
+            }
+        }
+        if r.yes(0.3) {
+            let k = r.n(n) as i64;
+            inp.balancing.push(crate::Balancing {
+                start: T0 + k * SLOT,
+                end: T0 + (k + 1) * SLOT,
+                fixed_w: Some(r.f(-5_000.0, 5_000.0)),
+                min_soc_percent: 10.0,
+                max_soc_percent: 100.0,
+            });
+        }
+
+        let plan = plan(&inp).unwrap_or_else(|| panic!("case {case}: no plan"));
+        assert_eq!(plan.slots.len(), n);
+        let started = if inp.asleep_slots > 0 { inp.sleep_min_slots } else { 0 };
+        for (i, j) in sleep_runs(&plan) {
+            let long_enough = j - i >= inp.sleep_min_slots as usize;
+            assert!(long_enough || (i == 0 && started > 0), "case {case}: sleep {i}..{j}");
+        }
+        let floor = inp.capacity_wh * inp.floor_percent / 100.0;
+        let cap = inp.capacity_wh * inp.max_soc_percent / 100.0;
+        let mut e = (inp.capacity_wh * inp.soc_percent / 100.0).clamp(floor, cap);
+        for (k, s) in plan.slots.iter().enumerate() {
+            let at = format!("case {case} slot {k}: {s:?}");
+            let fixed = inp.balancing.iter().find(|b| b.start == s.start).and_then(|b| b.fixed_w);
+            let forced = inp.forced.iter().find(|f| f.0 == s.start).map(|f| f.1);
+            let idle = inp.forced_idle.contains(&s.start);
+            let deficit = (inp.load_now_w - sun[k]).max(0.0);
+            let surplus = (sun[k] - inp.load_now_w).max(0.0);
+            assert!(s.power_w <= inp.charge_limit_w + 0.1 && -s.power_w <= inp.discharge_limit_w + 0.1, "{at}");
+
+            let asleep = s.intent == Intent::Sleep;
+            if asleep {
+                assert!(s.power_w == 0.0 && sun[k] < 50.0, "{at}");
+                assert!(fixed.is_none() && forced.is_none() && !idle, "{at}");
+            }
+            // After the bleed: a pack at its charge target is topped up for it.
+            let soc = (e - inp.bleed_w * 0.25).max(floor) / inp.capacity_wh * 100.0;
+            if let Some(w) = fixed {
+                assert!(s.power_w * w >= 0.0 && s.power_w.abs() <= w.abs() + 0.1, "{at}");
+            } else if let Some(c) = forced {
+                let done = if c <= 100 { soc >= f64::from(c) } else { soc <= 256.0 - f64::from(c) };
+                assert!(!done || s.power_w == 0.0, "{at} from {soc}");
+                assert!(if c <= 100 { s.power_w >= 0.0 } else { s.power_w <= 0.0 }, "{at}");
+            } else if idle {
+                assert_eq!((s.intent, s.power_w), (Intent::Idle, 0.0), "{at}");
+            } else {
+                assert!(inp.sell_from_battery || -s.power_w <= deficit + 0.1, "{at}");
+                assert!(!inp.ev_slots.contains(&s.start) || s.power_w >= 0.0, "{at}");
+            }
+
+            // The SoC the plan reports, from its own power.
+            let h = 0.25;
+            let e0 = if asleep { e } else { (e - inp.bleed_w * h).max(floor) };
+            let held = if asleep { 0.0 } else { (floor - (e - inp.bleed_w * h)).max(0.0) / 0.959 };
+            e = e0 + if s.power_w >= 0.0 { s.power_w * h * 0.959 } else { s.power_w * h / 0.959 };
+            assert!(e >= floor - 0.5 && e <= cap + 0.5, "{at}");
+            assert!((s.soc_end_percent * inp.capacity_wh / 100.0 - e).abs() < 1.0, "{at} vs {e}");
+            // And the grid: what the house, the battery and the PV leave over,
+            // plus the bleed bought at the floor. Asleep, no PV is harvested.
+            let net = if asleep { inp.load_now_w * h } else { (deficit - surplus + s.power_w) * h + held };
+            // (A flow under 0.5 Wh is reported as 0 W.)
+            assert!((s.import_wh - s.export_wh - net).abs() < 0.6, "{at} net {net}");
+            e = s.soc_end_percent * inp.capacity_wh / 100.0;
+        }
+    }
 }

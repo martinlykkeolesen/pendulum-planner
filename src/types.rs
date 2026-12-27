@@ -85,7 +85,8 @@ pub struct Inputs {
     #[serde(default)]
     pub no_daylight_sleep: bool,
     /// The inverters are asleep now and have been for this many slots
-    /// (0 = awake). A run shorter than `sleep_min_slots` continues.
+    /// (0 = awake). A run shorter than `sleep_min_slots` continues, until a
+    /// slot that forbids sleep.
     #[serde(default)]
     pub asleep_slots: u32,
     /// Cost per kWh discharged (wear), same currency as the prices.

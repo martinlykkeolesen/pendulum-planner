@@ -11,7 +11,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "lce-planner-api"
 version = "0.14.0"
-source = "git+https://github.com/local-control-for-emaldo/local-control-for-emaldo#d2e63172edb6309e9f19487f1ac06fc909f06e2a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "912f2ddaa931a5313d7f5c72893248bec3bd2b4af6feac2a3381eb6f35ad2fda"
 dependencies = [
  "serde",
 ]
@@ -24,7 +25,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "pendulum-planner"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "lce-planner-api",
  "serde",

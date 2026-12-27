@@ -14,8 +14,11 @@
 // * The bleed drains the pack in every awake slot; rest is a 0 W setpoint.
 //   At the floor the bleed is bought from the grid.
 // * Sleep (inverters off) is a state of its own: no bleed, no battery flow,
-//   no PV, the house from the grid. The state carries how long the current
-//   sleep run has lasted, so every run lasts at least `sleep_min_slots`.
+//   no PV, the house from the grid. A run starts as one jump of
+//   `sleep_min_slots`, so none is shorter, also at the end of the horizon.
+//   Never with 50 W of PV or more in the forecast.
+// * Slots the host sets itself (schedule idle/charge/discharge, scheduled
+//   balancing block) get exactly that: no PV surplus is stored on top.
 // * PV routing: with `pv_routing` the plan may export PV surplus and leave
 //   room for cheaper PV later. Without it the surplus is stored before
 //   anything is exported, as the Emaldo firmware does.
@@ -48,13 +51,19 @@ struct Flow {
     cost: f64,
 }
 
-/// Back-pointer: the cell the cheapest path came from and its action.
+/// Back-pointer of an awake slot: the cell the cheapest path came from and its
+/// action. Kept to 8 bytes: on the unit the host has 64 MB for everything.
 #[derive(Clone, Copy, Default)]
 struct Back {
+    /// Bin * 2, + 1 when the path was asleep until this slot.
     from: u32,
-    into: f64,
-    out: f64,
+    /// Battery energy, Wh (+ into, - out).
+    ac_wh: f32,
 }
+
+/// PV forecast from which a slot is never slept, W: the host's own DP and its
+/// sleep guards take the same limit.
+const SLEEP_MAX_PV_W: f64 = 50.0;
 
 struct Slot {
     start: i64,
@@ -76,6 +85,14 @@ struct Slot {
     band: Option<(f64, f64)>,
     /// In a balancing window or just before one: the inverters stay on.
     keep_awake: bool,
+}
+
+impl Slot {
+    /// The host runs its own setpoint here (scheduled block, schedule charge,
+    /// discharge or idle), so PV surplus is not stored on top of it.
+    fn host_set(&self) -> bool {
+        self.fixed_wh.is_some() || self.forced.is_some() || self.forced_idle
+    }
 }
 
 /// Value of a forecast series at `t`: the latest sample at or before `t`
@@ -112,7 +129,7 @@ impl Model<'_> {
     /// is the bleed bought from the grid at the floor.
     fn flow(&self, s: &Slot, e0: f64, hold_wh: f64, mut into_wh: f64, out_wh: f64) -> Flow {
         let room = (self.cap_wh - e0).max(0.0);
-        if !self.inp.pv_routing && out_wh <= 0.0 {
+        if !self.inp.pv_routing && out_wh <= 0.0 && !s.host_set() {
             // The firmware stores the PV surplus before it exports any.
             let forced = s.surplus_wh.min(self.inp.charge_limit_w * self.h).min(room / self.eff_s);
             into_wh = into_wh.max(forced);
@@ -262,70 +279,76 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     let energy_price = from_grid + sun_share * (from_sun.clamp(0.0, from_grid.max(0.0)) - from_grid);
     let worth = |c: f64, e: f64| c - e / 1000.0 * energy_price;
 
-    // Forward pass over (mode, bin): mode 0 = awake, mode r = asleep for r
-    // slots (capped at the minimum run). Each cell keeps the cost and exact
-    // energy of the best path into it. The back-pointers keep only the
-    // action; the flows are re-simulated along the chosen path.
+    // Forward pass over the bins, awake and asleep. Each cell keeps the cost
+    // and exact energy of the best path into it. The back-pointers keep only
+    // the action; the flows are re-simulated along the chosen path.
+    // A sleeping pack keeps its energy, so a run of the minimum length is one
+    // jump from an awake cell to the asleep cell of the same bin: no run is
+    // ever shorter, and the memory does not grow with the minimum.
     let min_run = inp.sleep_min_slots as usize;
-    let modes = min_run + 1;
-    let cells = modes * nbins;
-    let e_start = (inp.capacity_wh * inp.soc_percent / 100.0).clamp(floor_wh, cap_wh);
-    let mut cost = vec![INF; cells];
-    let mut energy = vec![0.0; cells];
-    let mut ncost = vec![INF; cells];
-    let mut nenergy = vec![0.0; cells];
-    let b0 = bin_of(e_start);
-    let m0 = (inp.asleep_slots as usize).min(min_run);
-    cost[m0 * nbins + b0] = 0.0;
-    energy[m0 * nbins + b0] = e_start;
-    let mut back = vec![Back::default(); n * cells];
-    let step = inp.option_step_bins.max(1) as usize;
-
+    let may_sleep: Vec<bool> = slots
+        .iter()
+        .map(|s| {
+            min_run > 0
+                && !s.keep_awake
+                && !s.host_set()
+                && s.pv_w < SLEEP_MAX_PV_W
+                && !(inp.no_daylight_sleep && s.daylight)
+        })
+        .collect();
+    let mut slept = vec![0.0; n + 1]; // cost of sleeping slots 0..k
     for (k, s) in slots.iter().enumerate() {
-        ncost.fill(INF);
-        let nback = &mut back[k * cells..(k + 1) * cells];
-        for cell in 0..cells {
-            if cost[cell] == INF {
+        slept[k + 1] = slept[k] + m.sleep(s, 0.0).cost;
+    }
+    let can_start = min_run > 0 && min_run <= n;
+    // Awake cells of the last `min_run` slot boundaries: where runs start.
+    let rows = if can_start { min_run + 1 } else { 2 };
+    let mut awake = vec![vec![(INF, 0.0); nbins]; rows];
+    let mut asleep = vec![(INF, 0.0); nbins];
+    let mut back = vec![Back::default(); n * nbins];
+    let mut run_starts = vec![false; n * nbins]; // asleep cell: the jump, not one slot more
+    let e_start = (inp.capacity_wh * inp.soc_percent / 100.0).clamp(floor_wh, cap_wh);
+    let b0 = bin_of(e_start);
+    // Already asleep: the minimum run is finished first, unless a slot forbids it.
+    let left = min_run.saturating_sub(inp.asleep_slots as usize);
+    let k0 = if inp.asleep_slots > 0 { may_sleep.iter().take(left).take_while(|x| **x).count() } else { 0 };
+    if inp.asleep_slots > 0 && min_run > 0 {
+        asleep[b0] = (slept[k0], e_start);
+    } else {
+        awake[0][b0] = (0.0, e_start);
+    }
+    let step = inp.option_step_bins.max(1) as usize;
+    let mut sleepable = 0; // slots in a row, up to and including this one
+
+    for (k, s) in slots.iter().enumerate().skip(k0) {
+        let now_row = std::mem::take(&mut awake[k % rows]);
+        let mut next_row = std::mem::take(&mut awake[(k + 1) % rows]);
+        next_row.fill((INF, 0.0));
+        let nback = &mut back[k * nbins..(k + 1) * nbins];
+        for cell in 0..nbins {
+            // Awake, or asleep long enough to wake: the same choices from
+            // here, so only the better of the two goes on.
+            let (from_awake, from_asleep) = (now_row[cell], asleep[cell]);
+            let woken = from_asleep.0 < INF
+                && (from_awake.0 == INF || worth(from_asleep.0, from_asleep.1) < worth(from_awake.0, from_awake.1));
+            let (base, e_cell) = if woken { from_asleep } else { from_awake };
+            if base == INF {
                 continue;
             }
-            let mode = cell / nbins;
-            let base = cost[cell];
-            let mut relax = |nm: usize, f: Flow, into: f64, out: f64| {
+            let from = cell as u32 * 2 + u32::from(woken);
+            let mut relax = |f: Flow, into: f64, out: f64| {
                 let off_band = s
                     .band
                     .map_or(0.0, |(lo, hi)| (lo - f.e_after).max(0.0) + (f.e_after - hi).max(0.0));
                 let undelivered = s.fixed_wh.map_or(0.0, |w| (w.abs() - into.max(out)).max(0.0));
                 let c = base + f.cost + f.into_wh / 1000.0 * inp.charge_cost_per_kwh + (off_band + undelivered) * penalty;
-                let nc = nm * nbins + bin_of(f.e_after);
-                if ncost[nc] == INF || worth(c, f.e_after) < worth(ncost[nc], nenergy[nc]) - 1e-12 {
-                    ncost[nc] = c;
-                    nenergy[nc] = f.e_after;
-                    nback[nc] = Back { from: cell as u32, into, out };
+                let to = bin_of(f.e_after);
+                if next_row[to].0 == INF || worth(c, f.e_after) < worth(next_row[to].0, next_row[to].1) - 1e-12 {
+                    next_row[to] = (c, f.e_after);
+                    nback[to] = Back { from, ac_wh: (into - out) as f32 };
                 }
             };
-            if min_run > 0
-                && !s.keep_awake
-                && !s.forced_idle
-                && s.forced.is_none()
-                && !(inp.no_daylight_sleep && s.daylight)
-            {
-                relax((mode + 1).min(min_run), m.sleep(s, energy[cell]), 0.0, 0.0);
-            }
-            if mode > 0 && mode < min_run {
-                continue; // a run shorter than the minimum goes on
-            }
-            // Awake, or free to wake: the same choices from here, so only the
-            // better of the two goes on.
-            if min_run > 0 {
-                let twin = if mode == 0 { cell + min_run * nbins } else { cell - min_run * nbins };
-                if cost[twin] < INF {
-                    let (a, b) = (worth(cost[twin], energy[twin]), worth(cost[cell], energy[cell]));
-                    if a < b || (mode > 0 && a == b) {
-                        continue;
-                    }
-                }
-            }
-            let (e0, hold) = m.after_bleed(energy[cell], bleed_wh);
+            let (e0, hold) = m.after_bleed(e_cell, bleed_wh);
             if let Some(w) = s.fixed_wh {
                 // The host delivers the block over schedule, car and selling.
                 let (into, out) = if w > 0.0 {
@@ -340,7 +363,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 } else {
                     (0.0, (-w).min(discharge_max).min((e0 - floor_wh).max(0.0) * m.eff_d))
                 };
-                relax(0, m.flow(s, e0, hold, into, out), into, out);
+                relax(m.flow(s, e0, hold, into, out), into, out);
                 continue;
             }
             if let Some(c) = s.forced {
@@ -361,10 +384,10 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                     let target = (inp.capacity_wh * (256 - c as u32) as f64 / 100.0).max(floor_wh);
                     (0.0, ((e0 - target) * m.eff_d).clamp(0.0, discharge_max))
                 };
-                relax(0, m.flow(s, e0, hold, into, out), into, out);
+                relax(m.flow(s, e0, hold, into, out), into, out);
                 continue;
             }
-            relax(0, m.flow(s, e0, hold, 0.0, 0.0), 0.0, 0.0);
+            relax(m.flow(s, e0, hold, 0.0, 0.0), 0.0, 0.0);
             if s.forced_idle {
                 continue;
             }
@@ -372,10 +395,10 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             // Charge: the exact full-power option, the PV surplus alone,
             // and the bin edges in reach (PV first, then grid).
             if room > 0.0 && charge_max > 0.0 {
-                relax(0, m.flow(s, e0, hold, charge_max, 0.0), charge_max, 0.0);
+                relax(m.flow(s, e0, hold, charge_max, 0.0), charge_max, 0.0);
                 if s.surplus_wh > 0.0 {
                     let pv = s.surplus_wh.min(charge_max);
-                    relax(0, m.flow(s, e0, hold, pv, 0.0), pv, 0.0);
+                    relax(m.flow(s, e0, hold, pv, 0.0), pv, 0.0);
                 }
                 let pv_stored = s.surplus_wh * m.eff_s;
                 let mut t = bin_of(e0) + 1;
@@ -390,7 +413,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                         if into > charge_max + 1e-9 {
                             break;
                         }
-                        relax(0, m.flow(s, e0, hold, into, 0.0), into, 0.0);
+                        relax(m.flow(s, e0, hold, into, 0.0), into, 0.0);
                     }
                     t += step;
                 }
@@ -401,9 +424,9 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 let avail = (e0 - floor_wh) * m.eff_d;
                 let full = cap_out.min(avail);
                 if full > 0.0 {
-                    relax(0, m.flow(s, e0, hold, 0.0, full), 0.0, full);
+                    relax(m.flow(s, e0, hold, 0.0, full), 0.0, full);
                     if inp.sell_from_battery && s.deficit_wh > 0.0 && s.deficit_wh < full {
-                        relax(0, m.flow(s, e0, hold, 0.0, s.deficit_wh), 0.0, s.deficit_wh);
+                        relax(m.flow(s, e0, hold, 0.0, s.deficit_wh), 0.0, s.deficit_wh);
                     }
                     let mut t = bin_of(e0) as isize;
                     while t >= 0 {
@@ -412,23 +435,44 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                             break;
                         }
                         if out > 0.0 {
-                            relax(0, m.flow(s, e0, hold, 0.0, out), 0.0, out);
+                            relax(m.flow(s, e0, hold, 0.0, out), 0.0, out);
                         }
                         t -= step as isize;
                     }
                 }
             }
         }
-        std::mem::swap(&mut cost, &mut ncost);
-        std::mem::swap(&mut energy, &mut nenergy);
+        awake[k % rows] = now_row;
+        awake[(k + 1) % rows] = next_row;
+
+        // Asleep after this slot: one more slot, or the end of a minimum run.
+        sleepable = if may_sleep[k] { sleepable + 1 } else { 0 };
+        let start = (can_start && sleepable >= min_run).then(|| k + 1 - min_run);
+        for cell in 0..nbins {
+            let mut to = (INF, 0.0);
+            if may_sleep[k] && asleep[cell].0 < INF {
+                to = (asleep[cell].0 + slept[k + 1] - slept[k], asleep[cell].1);
+            }
+            if let Some(j) = start {
+                let (c, e) = awake[j % rows][cell];
+                let c = c + slept[k + 1] - slept[j];
+                if c < INF && (to.0 == INF || worth(c, e) < worth(to.0, to.1) - 1e-12) {
+                    to = (c, e);
+                    run_starts[k * nbins + cell] = true;
+                }
+            }
+            asleep[cell] = to;
+        }
     }
 
-    let mut best = (INF, 0usize);
-    for cell in 0..cells {
-        if cost[cell] < INF {
-            let c = cost[cell] - (energy[cell] - floor_wh) / 1000.0 * m.eff_d * terminal;
-            if c < best.0 {
-                best = (c, cell);
+    let mut best = (INF, 0usize, false);
+    for (cells, is_asleep) in [(&awake[n % rows], false), (&asleep, true)] {
+        for (cell, &(c, e)) in cells.iter().enumerate() {
+            if c < INF {
+                let c = c - (e - floor_wh) / 1000.0 * m.eff_d * terminal;
+                if c < best.0 {
+                    best = (c, cell, is_asleep);
+                }
             }
         }
     }
@@ -437,24 +481,31 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     }
 
     // Walk the back-pointers to the start, then re-simulate the path.
-    let mut path = vec![(0usize, Back::default()); n];
-    let mut cell = best.1;
-    for k in (0..n).rev() {
-        let bk = back[k * cells + cell];
-        path[k] = (cell / nbins, bk);
-        cell = bk.from as usize;
+    let mut path: Vec<Option<f64>> = vec![None; n]; // battery Wh, None = asleep
+    let (mut k, mut cell, mut in_sleep) = (n, best.1, best.2);
+    while k > k0 {
+        let at = (k - 1) * nbins + cell;
+        if !in_sleep {
+            path[k - 1] = Some(f64::from(back[at].ac_wh));
+            in_sleep = back[at].from % 2 == 1;
+            cell = (back[at].from / 2) as usize;
+            k -= 1;
+        } else if run_starts[at] {
+            k -= min_run;
+            in_sleep = false;
+        } else {
+            k -= 1;
+        }
     }
     let mut flows = vec![Flow::default(); n];
-    let mut asleep = vec![false; n];
     let mut e = e_start;
     for (k, s) in slots.iter().enumerate() {
-        let (mode, bk) = path[k];
-        asleep[k] = mode > 0;
-        flows[k] = if asleep[k] {
-            m.sleep(s, e)
-        } else {
-            let (e0, hold) = m.after_bleed(e, bleed_wh);
-            m.flow(s, e0, hold, bk.into, bk.out)
+        flows[k] = match path[k] {
+            None => m.sleep(s, e),
+            Some(ac) => {
+                let (e0, hold) = m.after_bleed(e, bleed_wh);
+                m.flow(s, e0, hold, ac.max(0.0), (-ac).max(0.0))
+            }
         };
         e = flows[k].e_after;
     }
@@ -463,17 +514,20 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     let out: Vec<PlanSlot> = slots
         .iter()
         .zip(&flows)
-        .zip(&asleep)
-        .map(|((s, f), &asleep)| {
-            let (intent, power_w) = if asleep {
+        .zip(&path)
+        .map(|((s, f), action)| {
+            let (intent, power_w) = if action.is_none() {
                 (Intent::Sleep, 0.0)
             } else if f.out_wh > 0.5 {
                 (Intent::Discharge, -f.out_wh / h)
-            } else if f.into_wh > 0.5 && f.grid_in_wh > 0.5 {
-                // Any grid energy makes it a Charge: SelfUse is PV only.
+            } else if f.into_wh > 0.5 && (f.grid_in_wh > 0.5 || s.host_set()) {
+                // Any grid energy makes it a Charge: SelfUse is PV only, and
+                // the host follows the surplus in it, not the planned power.
                 (Intent::Charge, f.into_wh / h)
             } else if f.into_wh > 0.5 {
                 (Intent::SelfUse, f.into_wh / h)
+            } else if s.host_set() {
+                (Intent::Idle, 0.0)
             } else if s.surplus_wh > 0.0 || (!inp.pv_routing && s.pv_w > 0.0) {
                 // 0 W with PV: with routing, a planned export of the surplus.
                 // Without it the model stores PV first, so the host should
@@ -504,7 +558,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             "pendulum dp: soc={:.0}% floor={:.0}% cap={:.0}%, {} slots, in {:.2} kWh, out {:.2} kWh, cost {:.3}, pv_routing={}, pv={}, sleep {} slots",
             inp.soc_percent, floor_pct, cap_pct, n, charged, discharged, plan_cost, inp.pv_routing,
             if inp.pv.is_empty() && inp.site.is_some() { "clear-sky fallback" } else if inp.pv.is_empty() { "none" } else { "host" },
-            asleep.iter().filter(|a| **a).count()
+            path.iter().filter(|a| a.is_none()).count()
         ),
         slots: out,
         now_intent,
