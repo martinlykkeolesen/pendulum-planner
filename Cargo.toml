@@ -1,0 +1,22 @@
+[package]
+name = "pendulum-planner"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Cost-optimal battery planner for the Emaldo Power Core (dynamic programming over 15-min slots)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lce-planner-api = { git = "https://github.com/local-control-for-emaldo/local-control-for-emaldo", optional = true }
+
+[features]
+# Implement lce-planner-api's `Planner` (emaldo-local plugs it in by this).
+lce = ["dep:lce-planner-api"]
+
+[[bin]]
+name = "ep-cli"
+path = "src/bin/ep_cli.rs"
+
+[profile.release]
+opt-level = 3
